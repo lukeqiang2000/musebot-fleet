@@ -1,0 +1,30 @@
+# secrets - never commit
+*password*.txt
+secrets.json
+glm_key.txt
+.env
+*.key
+*.pem
+
+# runtime state / logs
+node_modules/
+*.log
+fleet-status.json
+cmd-inbox.jsonl
+game-chat-*.jsonl
+*-watermark.json
+coord-lock.json
+house_fleet_status.json
+fleet-goal*.json*
+fleet-plan.json
+
+# personal memory (templates live in examples/)
+mc-bot/memory/*.md
+mc-bot/memory-archive/
+mc-bot/config.json
+
+# junk
+__pycache__/
+*.bak
+*.bak-*
+.DS_Store
