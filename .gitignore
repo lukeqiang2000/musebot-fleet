@@ -17,6 +17,21 @@ coord-lock.json
 house_fleet_status.json
 fleet-goal*.json*
 fleet-plan.json
+# player summon / binding runtime state (contains player<->Telegram mapping)
+player-bindings.json
+player-cmd-queue.jsonl
+player-commands.jsonl
+summon-state.json
+special-users.json
+admin-users.json
+exitall-request.json
+observer-status.json
+observer-say.json
+game-commands.jsonl
+
+# plugin build artifacts
+botcmd-plugin/*.jar
+botcmd-plugin/classes/
 
 # personal memory (templates live in examples/)
 mc-bot/memory/*.md

@@ -266,7 +266,7 @@ setInterval(() => {
     busy: busyTask, goal, holeGuardStops, taskThreads: RULES.taskThreadsPerBot || 3, rulesVersion: RULES.version, memoryLoaded,
     creeperRule: 'hit-run-v1', creeperKills, creeperHits,
     combatRule: 'proactive-hostile-v2', hostileKills, bowReady: hasBowArrows(),
-    houseRebuild: 'digcells-v1',
+    houseRebuild: 'digcells-v2',
     automation: (typeof autoStats !== 'undefined' ? autoStats : null),
     inventory: invSummary(), keyInventory: keyInv(),
     held: bot.heldItem?.name || null,
@@ -711,8 +711,22 @@ async function gotoNear (pos, range = 2) {
         try { await rawGoto(w, 1, 30000) } catch (e) { log('GOTO waypoint err', e.message, 'continue') }
       }
     }
+    // Baritone-style long-distance segmentation (2026-12-20): split >64
+    // block trips into ~48-block legs (A* thinkTimeout stays bounded,
+    // replan each leg from live position), eat between legs.
+    if (dist > 64) {
+      const legs = Math.ceil(dist / 48)
+      for (let i = 1; i < legs; i++) {
+        const p0 = bot.entity.position
+        const t = 48 / Math.max(1, Math.hypot(pos.x - p0.x, pos.z - p0.z))
+        const wp = { x: Math.round(p0.x + (pos.x - p0.x) * t), y: Math.round(p0.y + (pos.y - p0.y) * t), z: Math.round(p0.z + (pos.z - p0.z) * t) }
+        log('GOTO leg', i, '/', legs, 'wp', wp.x, wp.y, wp.z, '->', pos.x, pos.y, pos.z)
+        try { await rawGoto(wp, 3, 120000) } catch (e) { log('GOTO leg err', e.message, 'continue') }
+        await eatUp(16).catch(() => {})
+      }
+    }
     try {
-      await rawGoto(pos, range, dist < 20 ? 30000 : 45000)
+      await rawGoto(pos, range, dist < 20 ? 30000 : dist > 64 ? 120000 : 45000)
     } catch (e) {
       // one retry with looser range after a short settle (door/stair lip)
       if (/timeout|no path/i.test(e.message)) {
@@ -1428,7 +1442,7 @@ async function digCells (cells) {
     stands.sort((a, b) => a.score - b.score)
     for (const cand of stands.slice(0, 3)) {
       try {
-        const ok = await race(gotoNear({ x: cand.s[0], y: cand.s[1], z: cand.s[2] }, 1), 12000)
+        const ok = await race(gotoNear({ x: cand.s[0], y: cand.s[1], z: cand.s[2] }, 1), 6000)
         if (!ok) { try { bot.pathfinder.stop() } catch {} }
         if (bot.entity.position.distanceTo(target.offset(0.5, 0.5, 0.5)) <= 4.5) return true
       } catch (e) { log('FASTDIG stand err', cand.s.join(','), e.message) }
@@ -1445,8 +1459,9 @@ async function digCells (cells) {
     if (/^(chest|trapped_chest|barrel|obsidian|nether_portal|bedrock)$/.test(cur.name) || /_sign$/.test(cur.name)) {
       refused++; log('FASTDIG protected refuse', cur.name, key); return true
     }
-    if (!await withMoveLock(() => moveIntoReach(x, y, z))) return false
-    return withActionLock(async () => {
+    // move+dig under one lock: another lane moving the body cancels digging
+    return withMoveLock(async () => {
+      if (!await moveIntoReach(x, y, z)) return false
       cur = bot.blockAt(target)
       if (!cur || /^(air|cave_air|void_air|water)$/.test(cur.name)) { skipped++; return true }
       if (/^(chest|trapped_chest|barrel|obsidian|nether_portal|bedrock)$/.test(cur.name) || /_sign$/.test(cur.name)) {
@@ -1488,10 +1503,10 @@ async function digCells (cells) {
         pending = failed
       }
       failedCells.push(...pending)
-      await collectDrops(8).catch(() => {})
+      if (bot.food < 14) await eatFood().catch(() => {})
       log('FASTDIG layer y', y, 'done', done, 'skip', skipped, 'refused', refused, 'failed', failedCells.length)
     }
-    await collectDrops(10).catch(() => {})
+    await collectDrops(6).catch(() => {})
     const secs = Math.max(1, Math.round((Date.now() - t0) / 1000))
     log('FASTDIG done dug', done, 'skip', skipped, 'refused', refused,
       'fail', failedCells.length, 'total', ordered.length, 'secs', secs, 'inv:', invSummary())
@@ -1560,7 +1575,7 @@ async function buildCells (itemName, cells) {
     stands.sort((a, b) => a.score - b.score)
     for (const cand of stands.slice(0, 3)) {
       try {
-        const ok = await race(gotoNear({ x: cand.s[0], y: cand.s[1], z: cand.s[2] }, 1), 12000)
+        const ok = await race(gotoNear({ x: cand.s[0], y: cand.s[1], z: cand.s[2] }, 1), 6000)
         if (!ok) { try { bot.pathfinder.stop() } catch {} }
         if (bot.entity.position.distanceTo(target.offset(0.5, 0.5, 0.5)) <= 4.5) return true
       } catch (e) { log('FASTBUILD stand err', cand.s.join(','), e.message) }
@@ -1592,8 +1607,8 @@ async function buildCells (itemName, cells) {
     const target = new Vec3(x, y, z)
     let cur = bot.blockAt(target)
     if (cur && nameMatches(cur.name)) { skipped++; return true }
-    if (!await withMoveLock(() => moveIntoReach(x, y, z))) return false
-    return withActionLock(async () => {
+    return withMoveLock(async () => {
+      if (!await moveIntoReach(x, y, z)) return false
       cur = bot.blockAt(target)
       if (cur && nameMatches(cur.name)) { skipped++; return true }
       if (cur && cur.name !== 'air' && !/water/.test(cur.name)) {

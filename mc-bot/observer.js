@@ -104,6 +104,16 @@ function initPlayerCmds () {
       } catch (e) { log('PLAYERCMD dispatch fail', e.message) }
     },
     reply: text => { chatChain = chatChain.then(() => sayInGame(text, 'player-cmd')).catch(() => {}) },
+    // Private whisper for Telegram binding codes (never public chat,
+    // never logged with the code).
+    whisper: (player, text) => {
+      chatChain = chatChain.then(async () => {
+        if (!bot || !authed) { log('WHISPER skipped, not authed'); return }
+        try { bot.chat(`/msg ${player} ${text}`) } catch (e) { log('WHISPER fail', e.message) }
+        appendJsonl(CHAT_LOG_FILE, { ts: new Date().toISOString(), dir: 'out', from: currentUser, text: `(私聊 ${player}) 绑定码已发送`, source: 'player-bind' })
+        await new Promise(r => setTimeout(r, 700))
+      }).catch(() => {})
+    },
     // OP list file if present (admins exempt); LuckPerms checked via file sync
     isAdmin: name => {
       try {
@@ -112,9 +122,57 @@ function initPlayerCmds () {
       } catch { return false }
     },
     fleetStatus: fleetStatusList,
+    // 一键退出所有 bot (manager only, checked in player-commands):
+    // hidden PowerShell kills loop parents + fleet/observer/notify/
+    // glm node processes (mc-bot dir + known scripts only, after a
+    // short delay so the reply gets out); MC java never matched.
+    exitAll: (player, online) => {
+      log('EXITALL by', player, 'online', online)
+      const ps = 'Start-Sleep -Seconds 3; ' +
+        'Get-CimInstance Win32_Process | Where-Object { ' +
+        "($_.Name -eq 'node.exe' -or $_.Name -eq 'cmd.exe') -and " +
+        "$_.CommandLine -like '*mc-bot*' -and " +
+        "($_.CommandLine -match 'fleet\\.js|bot\\.js|observer\\.js|" +
+        "notify\\.js|glm-coordinator\\.js') } | " +
+        'Sort-Object { if ($_.Name -eq \'cmd.exe\') { 0 } else { 1 } } | ' +
+        'ForEach-Object { Stop-Process -Id $_.ProcessId -Force ' +
+        '-ErrorAction SilentlyContinue }'
+      try {
+        require('child_process').spawn('powershell',
+          ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', ps],
+          { detached: true, stdio: 'ignore', windowsHide: true }).unref()
+      } catch (e) { log('EXITALL spawn fail', e.message) }
+    },
     log
   })
 }
+// /bot plugin queue: BotCmd Paper plugin appends player-cmd-queue.jsonl
+let queueOffset = 0
+setInterval(() => {
+  const f = path.join(__dirname, 'player-cmd-queue.jsonl')
+  let raw
+  try { raw = fs.readFileSync(f, 'utf8') } catch { return }
+  if (raw.length < queueOffset) queueOffset = 0
+  if (raw.length === queueOffset) return
+  const chunk = raw.slice(queueOffset)
+  queueOffset = raw.length
+  if (!playerCmds) initPlayerCmds()
+  for (const line of chunk.split('\n')) {
+    if (!line.trim()) continue
+    try {
+      const o = JSON.parse(line.replace(/^\uFEFF/, ''))
+      if (o.admin) { // sync admin list for exempt check
+        try {
+          const af = path.join(__dirname, 'admin-users.json')
+          const cur = JSON.parse(fs.readFileSync(af, 'utf8'))
+          const users = cur.users || cur
+          if (!users.includes(o.player)) { users.push(o.player); fs.writeFileSync(af, JSON.stringify({ users })) }
+        } catch { try { fs.writeFileSync(path.join(__dirname, 'admin-users.json'), JSON.stringify({ users: [o.player] })) } catch {} }
+      }
+      playerCmds.handle(o.player, '!bot ' + (o.args || '帮助'))
+    } catch (e) { log('PLAYERCMD queue parse err', e.message) }
+  }
+}, 1000)
 const INBOX_FILE = path.join(__dirname, 'game-chat-inbox.jsonl')
 const CHAT_LOG_FILE = path.join(__dirname, 'game-chat-log.jsonl')
 const GAME_CMD_FILE = path.join(__dirname, 'game-commands.jsonl')
@@ -185,7 +243,7 @@ async function apiReply (userText) {
   const players = bot ? Object.keys(bot.players || {}) : []
   const system = '你是 Muse 本人，正在 Minecraft 游戏里以观察者身份站在服主身边，和他通过游戏聊天对话。' +
     '你不是 Dolphin，不要自称 Dolphin。回复简短口语，像真人在游戏里打字，一般 1-3 句、不超过 200 字，不要用 markdown。' +
-    '背景：10 个机器人 MuseBot-MuseBot10 在生存模式干活，先装备防护再建房子，夜晚回二楼睡自己的床，不占别人的床；远距离允许传送，短距离和收集走路或交通工具，物品不 give，自卫反击。' +
+    '背景：机器人舰队在生存模式干活，先装备防护再建房子，夜晚回二楼睡自己的床，不占别人的床；禁止传送（tp），全部走路寻路或交通工具，物品不 give，自卫反击。' +
     '你负责盯指挥、汇报进度。不知道的就说不知道，不要编造进度数字。' +
     (pos ? `你现在坐标约 ${Math.round(pos.x)},${Math.round(pos.y)},${Math.round(pos.z)}。` : '') +
     `在线玩家：${players.join(',')}。`

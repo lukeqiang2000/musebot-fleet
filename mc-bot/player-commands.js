@@ -8,6 +8,7 @@
 // (User had not chosen source yet; this default is changeable.)
 const fs = require('fs')
 const path = require('path')
+const crypto = require('crypto')
 
 const OWNERS = ['luke', 'lukepad', 'lukes']
 const LIMIT = 3
@@ -30,7 +31,10 @@ class PlayerCommands {
     this.reply = opts.reply
     this.isAdmin = opts.isAdmin || (() => false)
     this.fleetStatus = opts.fleetStatus || (() => [])
+    this.exitAll = opts.exitAll || null
+    this.whisper = opts.whisper || null // private /msg for binding codes
     this.log = opts.log || (() => {})
+    this.bindingsFile = path.join(this.dir, 'player-bindings.json')
     this.stateFile = path.join(this.dir, 'summon-state.json')
     this.specialFile = path.join(this.dir, 'special-users.json')
     this.logFile = path.join(this.dir, 'player-commands.jsonl')
@@ -89,10 +93,19 @@ class PlayerCommands {
     return null
   }
 
+  // ---- Telegram binding (2026-12-20): game name <-> Telegram account.
+  // Shared file with telegram_bot.py; code is one-time, 10 min expiry,
+  // whispered privately, never written to the audit log.
+  bindings () {
+    return loadJson(this.bindingsFile, { codes: {}, bindings: {}, tg: {} })
+  }
+  saveBindings (b) { saveJson(this.bindingsFile, b) }
+
   helpText () {
     return '!bot 召唤 [1-3] [名称] | !bot 任务 <挖矿/砍树/跟随/钓鱼/农场/打怪/收集...> | ' +
       '!bot 暂停/继续/取消 | !bot 数量 | !bot 名称 <bot> <新名> | !bot 聊天 <内容> | ' +
-      '!bot 数据 [bot] | !bot 日志 开/关(管理者) | !bot 帮助。普通玩家最多召唤3个。'
+      '!bot 数据 [bot] | !bot 绑定 | !bot 解绑 | !bot 日志 开/关(管理者) | ' +
+      '!bot 一键退出(管理者) | !bot 帮助。普通玩家最多召唤3个。'
   }
 
   // returns reply text or null if not a !bot command
@@ -120,6 +133,48 @@ class PlayerCommands {
     const exempt = this.exempt(player)
     switch (verb) {
       case '帮助': case 'help': return this.helpText()
+      case '绑定': case 'bind': {
+        const b = this.bindings()
+        if (b.bindings[player]) {
+          return `${player} 已绑定 Telegram（${b.bindings[player].tg_username || b.bindings[player].tg_id}）。解绑用 !bot 解绑。`
+        }
+        // one live code per player; drop expired/old codes
+        const now = Date.now()
+        for (const [c, e] of Object.entries(b.codes)) {
+          if (e.player === player || e.expires < now) delete b.codes[c]
+        }
+        const alphabet = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'
+        let code = ''
+        do {
+          code = Array.from(crypto.randomBytes(6))
+            .map(x => alphabet[x % alphabet.length]).join('')
+        } while (b.codes[code])
+        b.codes[code] = { player, expires: now + 10 * 60 * 1000 }
+        this.saveBindings(b)
+        const tgBot = process.env.TELEGRAM_BOT_USERNAME || '@YourTelegramBot'
+        const msg = `绑定码 ${code}（10分钟内有效）：在 Telegram 给 ${tgBot} 发「绑定 ${code}」完成绑定，之后可在 Telegram 操作自己的 bot（限3个）。`
+        if (this.whisper) {
+          this.whisper(player, msg)
+          return `${player} 绑定码已私聊发给你，10分钟内在 Telegram 发给 ${tgBot} 完成绑定。`
+        }
+        return msg
+      }
+      case '解绑': case 'unbind': {
+        const b = this.bindings()
+        const cur = b.bindings[player]
+        if (!cur) return `${player} 还没有绑定 Telegram。`
+        delete b.tg[String(cur.tg_id)]
+        delete b.bindings[player]
+        this.saveBindings(b)
+        return `${player} 已解除 Telegram 绑定。`
+      }
+      case '绑定状态': case 'bindstatus': {
+        const b = this.bindings()
+        const cur = b.bindings[player]
+        return cur
+          ? `${player} 已绑定 Telegram（${cur.tg_username || cur.tg_id}，${cur.bound_at || ''}）。`
+          : `${player} 未绑定 Telegram，发 !bot 绑定 获取绑定码。`
+      }
       case '召唤': case 'summon': {
         let want = parseInt(rest[0]) || 1
         const alias = isNaN(parseInt(rest[0])) ? rest[0] : rest[1]
@@ -211,6 +266,21 @@ class PlayerCommands {
           `${this.display(b.name)} 血${b.health ?? '?'} 食${b.food ?? '?'} ` +
           `坐标${b.pos ? `${b.pos.x},${b.pos.y},${b.pos.z}` : '?'} ${b.busy ? '忙' : '闲'} ` +
           `背包:${(b.inventory || '未知').slice(0, 80)}`).join('；')
+      }
+      case '一键退出': case 'exitall': case '全部退出': {
+        if (!exempt) return '一键退出所有 bot 仅管理者可用。'
+        const online = this.fleetStatus().filter(b => b.online).length
+        // Clear summon assignments; observer kills fleet processes.
+        this.state.owners = {}
+        this.save()
+        if (this.exitAll) this.exitAll(player, online)
+        else {
+          try {
+            fs.writeFileSync(path.join(this.dir, 'exitall-request.json'),
+              JSON.stringify({ player, online, ts: new Date().toISOString() }))
+          } catch {}
+        }
+        return `已一键退出所有 bot（在线 ${online} 个下线中，MC 服务器不动）。`
       }
       case '日志': case 'log': {
         if (!exempt) return '日志仅管理者可见，你的 bot 进度用 !bot 数据 查看。'
